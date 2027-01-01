@@ -8,37 +8,31 @@
 import { ok as assert } from 'assert';
 import debugBuilder from 'debug';
 import * as fs from 'fs';
-import * as _ from 'lodash';
+import { createNullObject, hasOwn, isPlainObject, mergeWith, setProperty } from '../utils';
 import * as path from 'path';
 import * as sax from 'sax';
-import stripBom from 'strip-bom';
-import * as url from 'url';
 import { HttpClient } from '../http';
 import { NamespaceContext } from '../nscontext';
 import { IOptions } from '../types';
-import { findPrefix, splitQName, TNS_PREFIX, xmlEscape } from '../utils';
+import { findPrefix, splitQName, stripBom, TNS_PREFIX, xmlAttributeEscape, xmlEscape } from '../utils';
 import * as elements from './elements';
 
 const debug = debugBuilder('node-soap');
 
 const XSI_URI = 'http://www.w3.org/2001/XMLSchema-instance';
+const DEFAULT_ENVELOPE_URIS = ['http://schemas.xmlsoap.org/soap/envelope/', 'http://www.w3.org/2003/05/soap-envelope'];
+const IMPORT_REDIRECT_POLICY = Symbol('node-soap.importRedirectPolicy');
 
 export function trim(text) {
   return text.trim();
 }
 
-function deepMerge<A, B>(destination: A, source: B): A & B {
-  return _.mergeWith(destination, source, (a, b) => {
-    return Array.isArray(a) ? a.concat(b) : undefined;
-  });
-}
-
 function appendColon(ns: string): string {
-  return (ns && ns.charAt(ns.length - 1) !== ':') ? ns + ':' : ns;
+  return ns && ns.charAt(ns.length - 1) !== ':' ? ns + ':' : ns;
 }
 
 function noColonNameSpace(ns: string): string {
-  return (ns && ns.charAt(ns.length - 1) === ':') ? ns.substring(0, ns.length - 1) : ns;
+  return ns && ns.charAt(ns.length - 1) === ':' ? ns.substring(0, ns.length - 1) : ns;
 }
 
 interface IInitializedOptions extends IOptions {
@@ -68,7 +62,7 @@ export class WSDL {
     let fromFunc;
 
     this.uri = uri;
-    this.callback = () => { };
+    this.callback = () => {};
     this._includesWsdl = [];
 
     // initialize WSDL cache
@@ -103,7 +97,7 @@ export class WSDL {
 
         try {
           this.definitions.deleteFixedAttrs();
-          const services = this.services = this.definitions.services;
+          const services = (this.services = this.definitions.services);
           if (services) {
             for (name in services) {
               services[name].postProcess(this.definitions);
@@ -124,7 +118,7 @@ export class WSDL {
               binding.style = 'document';
             }
             const methods = binding.methods;
-            const topEls: elements.ITopElements = binding.topElements = {};
+            const topEls: elements.ITopElements = (binding.topElements = createNullObject());
             for (const methodName in methods) {
               if ((methods[methodName].style || binding.style) !== 'document') {
                 continue;
@@ -135,7 +129,7 @@ export class WSDL {
                 if (methods[methodName].output) {
                   outputName = methods[methodName].output.$name;
                 }
-                topEls[inputName] = { methodName: methodName, outputName: outputName };
+                setProperty(topEls, inputName, { methodName: methodName, outputName: outputName });
               }
             }
           }
@@ -148,7 +142,6 @@ export class WSDL {
           this.callback(e);
         }
       });
-
     });
   }
 
@@ -174,7 +167,7 @@ export class WSDL {
     const services = {};
     for (const name in this.services) {
       const service = this.services[name];
-      services[name] = service.description(this.definitions);
+      setProperty(services, name, service.description(this.definitions));
     }
     return services;
   }
@@ -214,10 +207,10 @@ export class WSDL {
       },
     };
     const stack: any[] = [{ name: null, object: root, schema: schema }];
-    const xmlns: any = {};
+    const acceptedEnvelopeURIs = this.options.wsdl_options?.acceptedEnvelopeURIs ?? DEFAULT_ENVELOPE_URIS;
+    const xmlns: any = createNullObject();
 
-    const refs = {};
-    let id; // {id:{hrefs:[],obj:}, ...}
+    const refs = createNullObject();
 
     p.onopentag = (node) => {
       const nsName = node.name;
@@ -229,41 +222,102 @@ export class WSDL {
       const elementAttributes = {};
       let hasNonXmlnsAttribute = false;
       let hasNilAttribute = false;
+      let xsiType;
+      const namespaceChanges: Array<{ name: string; hadValue: boolean; value?: string }> = [];
       const obj = {};
       const originalName = name;
 
-      if (!objectName && top.name === 'Body' && name !== 'Fault') {
-        let message = this.definitions.messages[name];
+      if (attrs.href) {
+        const id = attrs.href.substr(1);
+        if (!refs[id]) {
+          refs[id] = { hrefs: [], obj: null };
+        }
+        refs[id].hrefs.push({ par: top.object, key: name, obj: obj });
+      }
+      if (attrs.id) {
+        if (!refs[attrs.id]) {
+          refs[attrs.id] = { hrefs: [], obj: null };
+        }
+      }
+
+      // Handle element attributes
+      for (attributeName of Object.keys(attrs)) {
+        const value = attrs[attributeName];
+        if (/^xmlns:|^xmlns$/.test(attributeName)) {
+          const name = splitQName(attributeName).name;
+          namespaceChanges.push({
+            name,
+            hadValue: hasOwn(xmlns, name),
+            value: xmlns[name],
+          });
+          setProperty(xmlns, name, value);
+          continue;
+        }
+        hasNonXmlnsAttribute = true;
+        setProperty(elementAttributes, attributeName, value);
+      }
+
+      for (attributeName of Object.keys(elementAttributes)) {
+        const res = splitQName(attributeName);
+        if (xmlns[res.prefix] === XSI_URI) {
+          if (res.name === 'nil' && elementAttributes[attributeName] && (elementAttributes[attributeName].toLowerCase() === 'true' || elementAttributes[attributeName] === '1')) {
+            hasNilAttribute = true;
+          } else if (res.name === 'type') {
+            xsiType = elementAttributes[attributeName];
+          }
+        }
+      }
+
+      if (hasNonXmlnsAttribute) {
+        setProperty(obj, this.options.attributesKey, elementAttributes);
+      }
+
+      if (!objectName && top.isSoapBody && name !== 'Fault') {
+        let message = hasOwn(this.definitions.messages, name) ? this.definitions.messages[name] : undefined;
         // Support RPC/literal messages where response body contains one element named
         // after the operation + 'Response'. See http://www.w3.org/TR/wsdl#_names
         if (!message) {
           try {
             // Determine if this is request or response
             let isInput = false;
-            let isOutput = false;
-            if ((/Response$/).test(name)) {
-              isOutput = true;
+            if (/Response$/.test(name)) {
               name = name.replace(/Response$/, '');
-            } else if ((/Request$/).test(name)) {
+            } else if (/Request$/.test(name)) {
               isInput = true;
               name = name.replace(/Request$/, '');
-            } else if ((/Solicit$/).test(name)) {
+            } else if (/Solicit$/.test(name)) {
               isInput = true;
               name = name.replace(/Solicit$/, '');
             }
             // Look up the appropriate message as given in the portType's operations
             const portTypes = this.definitions.portTypes;
             const portTypeNames = Object.keys(portTypes);
-            // Currently this supports only one portType definition.
-            const portType = portTypes[portTypeNames[0]];
-            if (isInput) {
-              name = portType.methods[name].input.$name;
-            } else {
-              name = portType.methods[name].output.$name;
+
+            for (const portTypeName of portTypeNames) {
+              const portType = portTypes[portTypeName];
+              const method = hasOwn(portType.methods, name) ? portType.methods[name] : undefined;
+
+              if (!method) {
+                continue;
+              }
+
+              try {
+                if (isInput) {
+                  name = method.input.$name;
+                } else {
+                  name = method.output.$name;
+                }
+                message = hasOwn(this.definitions.messages, name) ? this.definitions.messages[name] : undefined;
+                break;
+              } catch {
+                throw new Error(`Failed to lookup message ${name} in methods`);
+              }
             }
-            message = this.definitions.messages[name];
+            if (!message) {
+              throw new Error(`Could not find message ${name}`);
+            }
             // 'cache' this alias to speed future lookups
-            this.definitions.messages[originalName] = this.definitions.messages[name];
+            setProperty(this.definitions.messages, originalName, message);
           } catch (e) {
             if (this.options.returnFault) {
               p.onerror(e);
@@ -271,57 +325,25 @@ export class WSDL {
           }
         }
 
+        if (!message || typeof message.description !== 'function') {
+          if (hasOwn(Object.prototype, originalName)) {
+            throw {
+              Fault: {
+                faultcode: 500,
+                faultstring: 'Invalid SOAP operation',
+                detail: `Could not find message ${originalName}`,
+                statusCode: 500,
+              },
+            };
+          }
+          throw new TypeError(`Cannot read properties of undefined (reading 'description') while looking up message ${originalName}`);
+        }
         topSchema = message.description(this.definitions);
         objectName = originalName;
       }
 
-      if (attrs.href) {
-        id = attrs.href.substr(1);
-        if (!refs[id]) {
-          refs[id] = { hrefs: [], obj: null };
-        }
-        refs[id].hrefs.push({ par: top.object, key: name, obj: obj });
-      }
-      if (id = attrs.id) {
-        if (!refs[id]) {
-          refs[id] = { hrefs: [], obj: null };
-        }
-      }
-
-      // Handle element attributes
-      for (attributeName in attrs) {
-        if (/^xmlns:|^xmlns$/.test(attributeName)) {
-          xmlns[splitQName(attributeName).name] = attrs[attributeName];
-          continue;
-        }
-        hasNonXmlnsAttribute = true;
-        elementAttributes[attributeName] = attrs[attributeName];
-      }
-
-      for (attributeName in elementAttributes) {
-        const res = splitQName(attributeName);
-        if (res.name === 'nil' && xmlns[res.prefix] === XSI_URI && elementAttributes[attributeName] &&
-          (elementAttributes[attributeName].toLowerCase() === 'true' || elementAttributes[attributeName] === '1')
-        ) {
-          hasNilAttribute = true;
-          break;
-        }
-      }
-
-      if (hasNonXmlnsAttribute) {
-        obj[this.options.attributesKey] = elementAttributes;
-      }
-
       // Pick up the schema for the type specified in element's xsi:type attribute.
       let xsiTypeSchema;
-      let xsiType;
-
-      for (const prefix in xmlns) {
-        if (xmlns[prefix] === XSI_URI && (`${prefix}:type` in elementAttributes)) {
-          xsiType = elementAttributes[`${prefix}:type`];
-          break;
-        }
-      }
 
       if (xsiType) {
         const type = splitQName(xsiType);
@@ -338,23 +360,56 @@ export class WSDL {
         }
       }
 
-      if (topSchema && topSchema[name + '[]']) {
-        name = name + '[]';
+      const arrayName = `${originalName}[]`;
+      if (topSchema && hasOwn(topSchema, arrayName)) {
+        name = arrayName;
       }
-      stack.push({ name: originalName, object: obj, schema: (xsiTypeSchema || (topSchema && topSchema[name])), id: attrs.id, nil: hasNilAttribute });
+      const schemaFromParent = topSchema && (getOwn(topSchema, originalName) || getOwn(topSchema, arrayName) || getOwn(topSchema, name) || getOwn(topSchema, `${name}[]`));
+      const responseMessage = this.definitions.messages && getOwn(this.definitions.messages, originalName);
+      const responseSchema = responseMessage && typeof responseMessage.description === 'function' && responseMessage.description(this.definitions);
+      const schemaName = xsiTypeSchema || schemaFromParent || (responseSchema && (getOwn(responseSchema, originalName) || getOwn(responseSchema, arrayName) || getOwn(responseSchema, name) || getOwn(responseSchema, `${name}[]`)));
+      const prefixEnd = nsName.indexOf(':');
+      const namespaceAttribute = prefixEnd === -1 ? 'xmlns' : 'xmlns:' + nsName.slice(0, prefixEnd);
+      const isEnvelope = stack.length === 1 && originalName === 'Envelope';
+      const isSoapBody =
+        top.envelopeNamespace !== undefined && originalName === 'Body' && (attrs[namespaceAttribute] ?? top.envelopeAttributes[namespaceAttribute]) === top.envelopeNamespace && acceptedEnvelopeURIs.includes(top.envelopeNamespace);
+      stack.push({
+        name: originalName,
+        object: obj,
+        schema: schemaName,
+        id: attrs.id,
+        nil: hasNilAttribute,
+        envelopeNamespace: isEnvelope ? attrs[namespaceAttribute] : undefined,
+        envelopeAttributes: isEnvelope ? attrs : undefined,
+        isSoapBody,
+        namespaceChanges,
+      });
     };
 
     p.onclosetag = (nsName) => {
       const cur: any = stack.pop();
+      for (let i = cur.namespaceChanges.length - 1; i >= 0; i--) {
+        const change = cur.namespaceChanges[i];
+        if (change.hadValue) {
+          setProperty(xmlns, change.name, change.value);
+        } else {
+          delete xmlns[change.name];
+        }
+      }
       let obj = cur.object;
       const top = stack[stack.length - 1];
       const topObject = top.object;
       const topSchema = top.schema;
       const name = splitQName(nsName).name;
 
-      if (typeof cur.schema === 'string' && (cur.schema === 'string' || cur.schema.split(':')[1] === 'string')) {
+      /**
+       * When parsing a string element, we need to correctly transform `<tag></tag>`
+       * to an empty string.
+       */
+      const isStringElement = typeof cur.schema === 'string' && splitQName(cur.schema).name === 'string';
+      if (isStringElement) {
         if (typeof obj === 'object' && Object.keys(obj).length === 0) {
-          obj = cur.object = (this.options.preserveWhitespace ? cur.text || '' : '');
+          obj = cur.object = this.options.preserveWhitespace ? cur.text || '' : '';
         }
       }
 
@@ -366,22 +421,23 @@ export class WSDL {
         }
       }
 
-      if (_.isPlainObject(obj) && !Object.keys(obj).length) {
+      if (isPlainObject(obj) && !Object.keys(obj).length) {
         obj = null;
       }
 
-      if (topSchema && topSchema[name + '[]']) {
-        if (!topObject[name]) {
-          topObject[name] = [];
+      const arrayName = `${name}[]`;
+      if (topSchema && hasOwn(topSchema, arrayName)) {
+        if (!hasOwn(topObject, name)) {
+          setProperty(topObject, name, []);
         }
         topObject[name].push(obj);
-      } else if (name in topObject) {
+      } else if (hasOwn(topObject, name)) {
         if (!Array.isArray(topObject[name])) {
           topObject[name] = [topObject[name]];
         }
         topObject[name].push(obj);
       } else {
-        topObject[name] = obj;
+        setProperty(topObject, name, obj);
       }
 
       if (cur.id) {
@@ -399,8 +455,8 @@ export class WSDL {
       if (/<\?xml[\s\S]+\?>/.test(text)) {
         const top = stack[stack.length - 1];
         const value = this.xmlToObject(text);
-        if (top.object[this.options.attributesKey]) {
-          top.object[this.options.valueKey] = value;
+        if (getOwn(top.object, this.options.attributesKey)) {
+          setProperty(top.object, this.options.valueKey, value);
         } else {
           top.object = value;
         }
@@ -436,7 +492,7 @@ export class WSDL {
       const name = splitQName(top.schema).name;
       let value;
 
-      if (this.options && this.options.customDeserializer && this.options.customDeserializer[name]) {
+      if (this.options && this.options.customDeserializer && hasOwn(this.options.customDeserializer, name)) {
         value = this.options.customDeserializer[name](text, top);
       } else {
         if (name === 'int' || name === 'integer' || name === 'short' || name === 'long') {
@@ -452,16 +508,14 @@ export class WSDL {
             text = originalText;
           }
           // handle string or other types
-          if (typeof top.object !== 'string') {
-            value = text;
-          } else {
-            value = top.object + text;
-          }
+          // sax can emit the text of one element in several pieces, so append to the text already stored
+          const previous = getOwn(top.object, this.options.attributesKey) ? getOwn(top.object, this.options.valueKey) : top.object;
+          value = typeof previous === 'string' ? previous + text : text;
         }
       }
 
-      if (top.object[this.options.attributesKey]) {
-        top.object[this.options.valueKey] = value;
+      if (getOwn(top.object, this.options.attributesKey)) {
+        setProperty(top.object, this.options.valueKey, value);
       } else {
         top.object = value;
       }
@@ -474,7 +528,8 @@ export class WSDL {
       saxStream.on('closetag', p.onclosetag);
       saxStream.on('cdata', p.oncdata);
       saxStream.on('text', p.ontext);
-      xml.pipe(saxStream)
+      xml
+        .pipe(saxStream)
         .on('error', (err) => {
           callback(err);
         })
@@ -495,14 +550,18 @@ export class WSDL {
 
     function finish() {
       // MultiRef support: merge objects instead of replacing
-      for (const n in refs) {
+      for (const n of Object.keys(refs)) {
         const ref = refs[n];
         for (const href of ref.hrefs) {
-          Object.assign(href.obj, ref.obj);
+          if (ref.obj && typeof ref.obj === 'object') {
+            for (const key of Object.keys(ref.obj)) {
+              setProperty(href.obj, key, ref.obj[key]);
+            }
+          }
         }
       }
 
-      if (root.Envelope) {
+      if (hasOwn(root, 'Envelope') && root.Envelope) {
         const body = root.Envelope.Body;
         if (body && body.Fault) {
           const fault = body.Fault;
@@ -514,9 +573,9 @@ export class WSDL {
           string = string || fault.faultstring;
           detail = detail || fault.detail;
           // SOAP 1.2
-          code = code || fault.Code && `${fault.Code.Value}: ${fault.Code.Subcode && fault.Code.Subcode.Value}`;
-          string = string || fault.Reason && fault.Reason.Text.$value;
-          string = string || fault.Reason && fault.Reason.Text;
+          code = code || (fault.Code && `${fault.Code.Value}: ${fault.Code.Subcode && fault.Code.Subcode.Value}`);
+          string = string || (fault.Reason && fault.Reason.Text.$value);
+          string = string || (fault.Reason && fault.Reason.Text);
           detail = detail || fault.Detail;
 
           const error: any = new Error(code + ': ' + string + (detail ? ': ' + JSON.stringify(detail) : ''));
@@ -527,6 +586,10 @@ export class WSDL {
         return root.Envelope;
       }
       return root;
+    }
+
+    function getOwn(object, key) {
+      return object && hasOwn(object, key) ? object[key] : undefined;
     }
   }
 
@@ -567,13 +630,20 @@ export class WSDL {
    * @param {String} nsURI
    * @param {String} type
    */
-  public objectToDocumentXML(name: string, params, nsPrefix: string, nsURI?: string, type?: string) {
+  public objectToDocumentXML(name: string, params, nsPrefix: string, nsURI?: string, type?: string, options?: any) {
     // If user supplies XML already, just use that.  XML Declaration should not be present.
     if (params && params._xml) {
       return params._xml;
     }
     const args = {};
-    args[name] = params;
+    const opts = options || {};
+    if (opts.overrideBaseElement) {
+      Object.keys(params).forEach((k: string) => {
+        setProperty(args, k, params[k]);
+      });
+    } else {
+      setProperty(args, name, params);
+    }
     const parameterTypeObj = type ? this.findSchemaObject(nsURI, type) : null;
     return this.objectToXML(args, null, nsPrefix, nsURI, true, null, parameterTypeObj);
   }
@@ -594,29 +664,26 @@ export class WSDL {
     nsPrefix = nsPrefix || findPrefix(defs.xmlns, nsURI);
 
     nsURI = nsURI || defs.xmlns[nsPrefix];
-    nsPrefix = nsPrefix === TNS_PREFIX ? '' : (nsPrefix + ':');
+    nsPrefix = nsPrefix === TNS_PREFIX ? '' : nsPrefix + ':';
 
     parts.push(['<', nsPrefix, name, '>'].join(''));
 
     for (const key in params) {
-      if (!params.hasOwnProperty(key)) {
+      if (!Object.prototype.hasOwnProperty.call(params, key)) {
         continue;
       }
       if (key !== nsAttrName) {
         const value = params[key];
         if (key === this.options.xmlKey) {
-          parts.push(this.objectToXML({[key]: value}, null, nsPrefix, nsURI));
+          parts.push(this.objectToXML({ [key]: value }, null, nsPrefix, nsURI));
         } else {
           const prefixedKey = (isParts ? '' : nsPrefix) + key;
           const attributes = [];
-          if (typeof value === 'object' && value.hasOwnProperty(this.options.attributesKey)) {
-            const attrs = value[this.options.attributesKey];
-            for (const n in attrs) {
-              attributes.push(' ' + n + '=' + '"' + attrs[n] + '"');
-            }
+          if (typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, this.options.attributesKey)) {
+            attributes.push(this.processAttributes(value, new NamespaceContext()));
           }
           parts.push(['<', prefixedKey].concat(attributes).concat('>').join(''));
-          parts.push((typeof value === 'object') ? this.objectToXML(value, key, nsPrefix, nsURI) : xmlEscape(value));
+          parts.push(typeof value === 'object' ? this.objectToXML(value, key, nsPrefix, nsURI) : xmlEscape(value));
           parts.push(['</', prefixedKey, '>'].join(''));
         }
       }
@@ -650,6 +717,16 @@ export class WSDL {
   public objectToXML(obj, name: string, nsPrefix: any, nsURI: string, isFirst?: boolean, xmlnsAttr?, schemaObject?, nsContext?: NamespaceContext) {
     const schema = this.definitions.schemas[nsURI];
 
+    if (this.options.overrideElementKey && Object.keys(this.options.overrideElementKey).length > 0) {
+      for (const key in this.options.overrideElementKey) {
+        const overrideKey = this.options.overrideElementKey[key];
+        if (obj && obj[key]) {
+          Object.defineProperty(obj, overrideKey, Object.getOwnPropertyDescriptor(obj, key));
+          delete obj[key];
+        }
+      }
+    }
+
     let parentNsPrefix = nsPrefix ? nsPrefix.parent : undefined;
     if (typeof parentNsPrefix !== 'undefined') {
       // we got the parentNsPrefix for our array. setting the namespace-variable back to the current namespace string
@@ -678,7 +755,9 @@ export class WSDL {
           xmlnsAttrib += ' xmlns:' + nsPrefix + '="' + nsURI + '"';
         }
         // only add default namespace if the schema elementFormDefault is qualified
-        if (qualified || soapHeader) { xmlnsAttrib += ' xmlns="' + nsURI + '"'; }
+        if (qualified || soapHeader) {
+          xmlnsAttrib += ' xmlns="' + nsURI + '"';
+        }
       }
     }
 
@@ -719,43 +798,53 @@ export class WSDL {
 
       for (i = 0, n = obj.length; i < n; i++) {
         const item = obj[i];
-        const arrayAttr = this.processAttributes(item, nsContext);
+        const isArrayWithChoiceTagContainer = name === this.options.arrayWithChoiceTag;
+        const arrayAttr = isArrayWithChoiceTagContainer ? '' : this.processAttributes(item, nsContext);
         const correctOuterNsPrefix = nonSubNameSpace || parentNsPrefix || ns; // using the parent namespace prefix if given
 
         const body = this.objectToXML(item, name, nsPrefix, nsURI, false, null, schemaObject, nsContext);
 
-        let openingTagParts = ['<', name, arrayAttr, xmlnsAttrib];
-        if (!emptyNonSubNameSpaceForArray) {
-          openingTagParts = ['<', appendColon(correctOuterNsPrefix), name, arrayAttr, xmlnsAttrib];
-        }
-
-        if (body === '' && this.options.useEmptyTag) {
-          // Use empty (self-closing) tags if no contents
-          openingTagParts.push(' />');
-          parts.push(openingTagParts.join(''));
-        } else {
-          openingTagParts.push('>');
-          if (this.options.namespaceArrayElements || i === 0) {
-            parts.push(openingTagParts.join(''));
-          }
+        if (isArrayWithChoiceTagContainer) {
           parts.push(body);
-          if (this.options.namespaceArrayElements || i === n - 1) {
-            if (emptyNonSubNameSpaceForArray) {
-              parts.push(['</', name, '>'].join(''));
-            } else {
-              parts.push(['</', appendColon(correctOuterNsPrefix), name, '>'].join(''));
+        } else {
+          let openingTagParts = ['<', name, arrayAttr, xmlnsAttrib];
+          if (!emptyNonSubNameSpaceForArray) {
+            openingTagParts = ['<', appendColon(correctOuterNsPrefix), name, arrayAttr, xmlnsAttrib];
+          }
+
+          if (body === '' && this.options.useEmptyTag) {
+            // Use empty (self-closing) tags if no contents
+            openingTagParts.push(' />');
+            parts.push(openingTagParts.join(''));
+          } else {
+            openingTagParts.push('>');
+            if (this.options.namespaceArrayElements || i === 0) {
+              parts.push(openingTagParts.join(''));
+            }
+            parts.push(body);
+            if (this.options.namespaceArrayElements || i === n - 1) {
+              if (emptyNonSubNameSpaceForArray) {
+                parts.push(['</', name, '>'].join(''));
+              } else {
+                parts.push(['</', appendColon(correctOuterNsPrefix), name, '>'].join(''));
+              }
             }
           }
         }
       }
-    } else if (typeof obj === 'object') {
+    } else if (obj !== null && typeof obj === 'object') {
       let currentChildXmlnsAttrib = '';
-      for (name in obj) {
+
+      const orderedKeys = this._addSpecialKeys(obj, this._orderElementKeys(obj, schemaObject, schema));
+
+      for (name of orderedKeys) {
         // Happens when Object.create(null) is used, it will not inherit the Object prototype
         if (!obj.hasOwnProperty) {
           obj = Object.assign({}, obj);
         }
-        if (!obj.hasOwnProperty(name)) { continue; }
+        if (!Object.prototype.hasOwnProperty.call(obj, name)) {
+          continue;
+        }
         // don't process attributes as element
         if (name === this.options.attributesKey) {
           continue;
@@ -794,14 +883,11 @@ export class WSDL {
         if (isFirst) {
           value = this.objectToXML(child, name, nsPrefix, nsURI, false, null, schemaObject, nsContext);
         } else {
-
           if (this.definitions.schemas) {
             if (schema) {
               const childSchemaObject = this.findChildSchemaObject(schemaObject, name);
               // find sub namespace if not a primitive
-              if (childSchemaObject &&
-                ((childSchemaObject.$type && (childSchemaObject.$type.indexOf('xsd:') === -1)) ||
-                  childSchemaObject.$ref || childSchemaObject.$name)) {
+              if (childSchemaObject && ((childSchemaObject.$type && childSchemaObject.$type.indexOf('xsd:') === -1) || childSchemaObject.$ref || childSchemaObject.$name)) {
                 /*if the base name space of the children is not in the ingoredSchemaNamspaces we use it.
                  This is because in some services the child nodes do not need the baseNameSpace.
                  */
@@ -817,8 +903,16 @@ export class WSDL {
                   childName = elementQName.name;
                   if (elementQName.prefix === TNS_PREFIX) {
                     // Local element
-                    childNsURI = childSchemaObject.$targetNamespace;
-                    childNsPrefix = nsContext.registerNamespace(childNsURI);
+                    childNsURI = childSchemaObject.$targetNamespace || childSchemaObject.targetNamespace;
+                    // Reuse the prefix of the enclosing element when it is bound to the same namespace
+                    // and is not ignored; otherwise prefer the prefix that the WSDL declares, then a generated one.
+                    // overrideRootElement.xmlnsAttributes replaces the root declarations. Reuse the prefix only
+                    // when those declarations still bind it to the child's namespace.
+                    const rootXmlnsAttributes = this.options.overrideRootElement && this.options.overrideRootElement.xmlnsAttributes;
+                    const enclosingPrefixIsDeclared = !rootXmlnsAttributes || rootXmlnsAttributes.some((attribute) => typeof nsPrefix === 'string' && attribute.name === `xmlns:${nsPrefix}` && attribute.value === childNsURI);
+                    const enclosingPrefix =
+                      enclosingPrefixIsDeclared && typeof nsPrefix === 'string' && nsPrefix && nsPrefix !== TNS_PREFIX && !this.isIgnoredNameSpace(nsPrefix) && nsContext.getNamespaceURI(nsPrefix) === childNsURI ? nsPrefix : undefined;
+                    childNsPrefix = enclosingPrefix || findPrefix(this.definitions.xmlns, childNsURI) || nsContext.registerNamespace(childNsURI);
                     if (this.isIgnoredNameSpace(childNsPrefix)) {
                       childNsPrefix = nsPrefix;
                     }
@@ -866,11 +960,9 @@ export class WSDL {
                     // Add the prefix/namespace mapping, but not declare it
                     nsContext.addNamespace(typePrefix, typeURI);
                   }
-                  resolvedChildSchemaObject =
-                    this.findSchemaType(typeQName.name, typeURI) || childSchemaObject;
+                  resolvedChildSchemaObject = this.findSchemaType(typeQName.name, typeURI) || childSchemaObject;
                 } else {
-                  resolvedChildSchemaObject =
-                    this.findSchemaObject(childNsURI, childName) || childSchemaObject;
+                  resolvedChildSchemaObject = this.findSchemaObject(childNsURI, childName) || childSchemaObject;
                 }
 
                 if (childSchemaObject.$baseNameSpace && this.options.ignoreBaseNameSpaces) {
@@ -897,19 +989,11 @@ export class WSDL {
                   childXmlnsAttrib = null;
                 }
 
-                value = this.objectToXML(child, name, childNsPrefix, childNsURI,
-                  false, childXmlnsAttrib, resolvedChildSchemaObject, nsContext);
+                value = this.objectToXML(child, name, childNsPrefix, childNsURI, false, childXmlnsAttrib, resolvedChildSchemaObject, nsContext);
               } else if (obj[this.options.attributesKey] && obj[this.options.attributesKey].xsi_type) {
-                // if parent object has complex type defined and child not found in parent
-                const completeChildParamTypeObject = this.findChildSchemaObject(
-                  obj[this.options.attributesKey].xsi_type.type,
-                  obj[this.options.attributesKey].xsi_type.xmlns);
-
                 nonSubNameSpace = obj[this.options.attributesKey].xsi_type.prefix;
-                nsContext.addNamespace(obj[this.options.attributesKey].xsi_type.prefix,
-                  obj[this.options.attributesKey].xsi_type.xmlns);
-                value = this.objectToXML(child, name, obj[this.options.attributesKey].xsi_type.prefix,
-                  obj[this.options.attributesKey].xsi_type.xmlns, false, null, null, nsContext);
+                nsContext.addNamespace(obj[this.options.attributesKey].xsi_type.prefix, obj[this.options.attributesKey].xsi_type.xmlns);
+                value = this.objectToXML(child, name, obj[this.options.attributesKey].xsi_type.prefix, obj[this.options.attributesKey].xsi_type.xmlns, false, null, null, nsContext);
               } else {
                 if (Array.isArray(child)) {
                   if (emptyNonSubNameSpace) {
@@ -919,7 +1003,7 @@ export class WSDL {
                   }
                 }
 
-                value = this.objectToXML(child, name, nsPrefix, nsURI, false, null, null, nsContext);
+                value = this.objectToXML(child, name, nsPrefix, nsURI, false, null, name === this.options.arrayWithChoiceTag ? schemaObject : null, nsContext);
               }
             } else {
               value = this.objectToXML(child, name, nsPrefix, nsURI, false, null, null, nsContext);
@@ -937,10 +1021,7 @@ export class WSDL {
         const useEmptyTag = !value && this.options.useEmptyTag;
         if (!Array.isArray(child)) {
           // start tag
-          parts.push(['<', emptyNonSubNameSpace ? '' : appendColon(nonSubNameSpace || ns), name, attr, xmlnsAttrib,
-            (child === null ? ' xsi:nil="true"' : ''),
-            useEmptyTag ? ' />' : '>',
-          ].join(''));
+          parts.push(['<', emptyNonSubNameSpace ? '' : appendColon(nonSubNameSpace || ns), name, attr, xmlnsAttrib, child === null ? ' xsi:nil="true"' : '', useEmptyTag ? ' />' : '>'].join(''));
         }
 
         if (!useEmptyTag) {
@@ -952,7 +1033,7 @@ export class WSDL {
         }
       }
     } else if (obj !== undefined) {
-      parts.push((this.options.escapeXML) ? xmlEscape(obj) : obj);
+      parts.push(this.options.escapeXML ? xmlEscape(obj) : obj);
     }
     nsContext.popContext();
     return parts.join('');
@@ -988,12 +1069,13 @@ export class WSDL {
         if (v.prefix) {
           name = `${v.prefix}:${name}`;
         }
-        attr += ` xsi:type="${name}"`;
+        attr += ` xsi:type="${xmlAttributeEscape(name)}"`;
         if (v.xmlns) {
-          attr += ` xmlns:${v.prefix}="${v.xmlns}"`;
+          attr += ` xmlns:${v.prefix}="${xmlAttributeEscape(v.xmlns)}"`;
         }
       } else {
-        attr += ` ${k}="${xmlEscape(v)}"`;
+        // https://github.com/vpulim/node-soap/issues/1510
+        attr += ` ${k}="${xmlAttributeEscape(v)}"`;
       }
     });
 
@@ -1019,10 +1101,12 @@ export class WSDL {
     return schema.complexTypes[name];
   }
 
-  public findChildSchemaObject(parameterTypeObj: any, childName: any, backtrace?: any): any {
+  public findChildSchemaObject(parameterTypeObj: any, childName: any, backtrace?: any, namespaceURI?: string): any {
     if (!parameterTypeObj || !childName) {
       return null;
     }
+
+    namespaceURI = namespaceURI || parameterTypeObj.$targetNamespace || parameterTypeObj.targetNamespace;
 
     if (!backtrace) {
       backtrace = [];
@@ -1036,8 +1120,8 @@ export class WSDL {
     }
 
     let found = null;
+    //eslint-disable-next-line no-useless-assignment
     let i = 0;
-    let child;
     let ref;
 
     if (Array.isArray(parameterTypeObj.$lookupTypes) && parameterTypeObj.$lookupTypes.length) {
@@ -1055,6 +1139,9 @@ export class WSDL {
 
     const object = parameterTypeObj;
     if (object.$name === childName && object.name === 'element') {
+      if (!object.$targetNamespace && namespaceURI) {
+        object.$targetNamespace = namespaceURI;
+      }
       return object;
     }
     if (object.$ref) {
@@ -1076,7 +1163,7 @@ export class WSDL {
       }
       const typeDef = this.findSchemaType(typeInfo.name, childNsURI);
       if (typeDef) {
-        return this.findChildSchemaObject(typeDef, childName, backtrace);
+        return this.findChildSchemaObject(typeDef, childName, backtrace, childNsURI);
       }
     }
 
@@ -1089,13 +1176,13 @@ export class WSDL {
       }
       const baseDef = this.findSchemaType(baseInfo.name, childNsURI);
       if (baseDef) {
-        return this.findChildSchemaObject(baseDef, childName, backtrace);
+        return this.findChildSchemaObject(baseDef, childName, backtrace, childNsURI);
       }
     }
 
     if (Array.isArray(object.children) && object.children.length > 0) {
-      for (i = 0, child; child = object.children[i]; i++) {
-        found = this.findChildSchemaObject(child, childName, backtrace);
+      for (const child of object.children) {
+        found = this.findChildSchemaObject(child, childName, backtrace, namespaceURI);
         if (found) {
           break;
         }
@@ -1103,12 +1190,12 @@ export class WSDL {
         if (child.$base) {
           const baseQName = splitQName(child.$base);
           const childNameSpace = baseQName.prefix === TNS_PREFIX ? '' : baseQName.prefix;
-          childNsURI = child.xmlns[baseQName.prefix] || child.schemaXmlns[baseQName.prefix];
+          childNsURI = child.xmlns[baseQName.prefix] || child.schemaXmlns[baseQName.prefix] || (baseQName.prefix === TNS_PREFIX && (child.$targetNamespace || child.targetNamespace || namespaceURI));
 
           const foundBase = this.findSchemaType(baseQName.name, childNsURI);
 
           if (foundBase) {
-            found = this.findChildSchemaObject(foundBase, childName, backtrace);
+            found = this.findChildSchemaObject(foundBase, childName, backtrace, childNsURI);
 
             if (found) {
               found.$baseNameSpace = childNameSpace;
@@ -1117,10 +1204,12 @@ export class WSDL {
           }
         }
       }
-
     }
 
     if (!found && object.$name === childName) {
+      if (!object.$targetNamespace && namespaceURI) {
+        object.$targetNamespace = namespaceURI;
+      }
       return object;
     }
 
@@ -1133,8 +1222,7 @@ export class WSDL {
 
     const ignoredNamespaces = options ? options.ignoredNamespaces : null;
 
-    if (ignoredNamespaces &&
-      (Array.isArray(ignoredNamespaces.namespaces) || typeof ignoredNamespaces.namespaces === 'string')) {
+    if (ignoredNamespaces && (Array.isArray(ignoredNamespaces.namespaces) || typeof ignoredNamespaces.namespaces === 'string')) {
       if (ignoredNamespaces.override) {
         this.options.ignoredNamespaces = ignoredNamespaces.namespaces;
       } else {
@@ -1163,6 +1251,7 @@ export class WSDL {
     } else {
       this.options.namespaceArrayElements = true;
     }
+    this.options.arrayWithChoiceTag = options.arrayWithChoiceTag;
 
     // Allow any request headers to keep passing through
     this.options.wsdl_headers = options.wsdl_headers;
@@ -1186,7 +1275,11 @@ export class WSDL {
     // Works only in client
     this.options.forceSoap12Headers = options.forceSoap12Headers;
     this.options.customDeserializer = options.customDeserializer;
+    this.options.forceUseSchemaXmlns = options.forceUseSchemaXmlns;
 
+    if (options.overrideElementKey !== undefined) {
+      this.options.overrideElementKey = options.overrideElementKey;
+    }
     if (options.overrideRootElement !== undefined) {
       this.options.overrideRootElement = options.overrideRootElement;
     }
@@ -1203,14 +1296,22 @@ export class WSDL {
 
     let includePath: string;
     if (!/^https?:/i.test(this.uri) && !/^https?:/i.test(include.location)) {
-      const isFixed = (this.options.wsdl_options !== undefined && this.options.wsdl_options.hasOwnProperty('fixedPath')) ? this.options.wsdl_options.fixedPath : false;
+      const isFixed = this.options.wsdl_options !== undefined && Object.prototype.hasOwnProperty.call(this.options.wsdl_options, 'fixedPath') ? this.options.wsdl_options.fixedPath : false;
       if (isFixed) {
         includePath = path.resolve(path.dirname(this.uri), path.parse(include.location).base);
       } else {
         includePath = path.resolve(path.dirname(this.uri), include.location);
       }
     } else {
-      includePath = url.resolve(this.uri || '', include.location);
+      if (/^https?:/i.test(include.location)) {
+        includePath = include.location;
+      } else {
+        try {
+          includePath = new URL(include.location, this.uri || '').toString();
+        } catch {
+          includePath = include.location;
+        }
+      }
     }
 
     const options = Object.assign({}, this.options);
@@ -1224,6 +1325,8 @@ export class WSDL {
       } catch (e) {
         return callback(e);
       }
+
+      options.wsdl_options = this._protectImportRedirects(options.wsdl_options, this.options.wsdl_options.overrideImportLocation, options);
     }
 
     open_wsdl_recursive(includePath, options, (err, wsdl) => {
@@ -1234,8 +1337,8 @@ export class WSDL {
       this._includesWsdl.push(wsdl);
 
       if (wsdl.definitions instanceof elements.DefinitionsElement) {
-        _.mergeWith(this.definitions, wsdl.definitions, (a, b) => {
-          return (a instanceof elements.SchemaElement) ? a.merge(b) : undefined;
+        mergeWith(this.definitions, wsdl.definitions, (a, b) => {
+          return a instanceof elements.SchemaElement ? a.merge(b) : undefined;
         });
       } else {
         return callback(new Error('wsdl.defintions is not an instance of elements.DefinitionsElement'));
@@ -1245,6 +1348,64 @@ export class WSDL {
         callback(err);
       });
     });
+  }
+
+  private _setRedirectLocation(redirectOptions: Record<string, any>, location: string): void {
+    const redirectUrl = new URL(location, redirectOptions.href);
+    if (redirectUrl.protocol !== 'http:' && redirectUrl.protocol !== 'https:') {
+      throw new Error(`Redirected WSDL import must use HTTP or HTTPS: ${redirectUrl.href}`);
+    }
+
+    Object.assign(redirectOptions, {
+      auth: redirectUrl.username ? `${decodeURIComponent(redirectUrl.username)}:${decodeURIComponent(redirectUrl.password)}` : undefined,
+      host: redirectUrl.host,
+      hostname: redirectUrl.hostname.startsWith('[') ? redirectUrl.hostname.slice(1, -1) : redirectUrl.hostname,
+      href: redirectUrl.href,
+      path: redirectUrl.pathname + redirectUrl.search,
+      pathname: redirectUrl.pathname,
+      port: redirectUrl.port ? Number(redirectUrl.port) : '',
+      protocol: redirectUrl.protocol,
+      query: null,
+      search: redirectUrl.search,
+    });
+  }
+
+  private _protectImportRedirects(wsdlOptions: Record<string, any>, overrideImportLocation: (location: string, parent: string, include: string, options: IOptions) => string, options: IOptions): Record<string, any> {
+    const protectedOptions: any = Object.assign({}, wsdlOptions);
+    const existingPolicy = protectedOptions[IMPORT_REDIRECT_POLICY];
+    const existingBeforeRedirect = existingPolicy ? existingPolicy.beforeRedirect : protectedOptions.beforeRedirect;
+
+    protectedOptions[IMPORT_REDIRECT_POLICY] = { beforeRedirect: existingBeforeRedirect };
+    protectedOptions.beforeRedirect = (redirectOptions, responseDetails, requestDetails) => {
+      const locationHeader = Object.keys(responseDetails.headers || {}).find((header) => header.toLowerCase() === 'location');
+      const suppliedLocation = locationHeader ? responseDetails.headers[locationHeader] : redirectOptions.href;
+      const requestedLocation = overrideImportLocation(redirectOptions.href, requestDetails.url, suppliedLocation, options);
+
+      if (typeof requestedLocation !== 'string') {
+        throw new Error('overrideImportLocation must return a string for redirected WSDL imports');
+      }
+
+      const previousOrigin = new URL(requestDetails.url).origin;
+      const redirectedLocation = new URL(requestedLocation, redirectOptions.href);
+      if (redirectedLocation.origin !== previousOrigin) {
+        redirectOptions.auth = undefined;
+        for (const header of Object.keys(redirectOptions.headers || {})) {
+          if (/^(authorization|cookie|proxy-authorization)$/i.test(header)) {
+            delete redirectOptions.headers[header];
+          }
+        }
+      }
+
+      if (redirectedLocation.href !== redirectOptions.href) {
+        this._setRedirectLocation(redirectOptions, redirectedLocation.href);
+      }
+
+      if (typeof existingBeforeRedirect === 'function') {
+        existingBeforeRedirect(redirectOptions, responseDetails, requestDetails);
+      }
+    };
+
+    return protectedOptions;
   }
 
   private _parse(xml): elements.DefinitionsElement {
@@ -1311,15 +1472,14 @@ export class WSDL {
   private _fromXML(xml: string): void {
     this.definitions = this._parse(xml);
     this.definitions.descriptions = {
-      types: {},
-      elements: {},
+      types: createNullObject(),
+      elements: createNullObject(),
     };
     this.xml = xml;
   }
 
-  private _fromServices(services): void {
-
-  }
+  //eslint-disable-next-line @typescript-eslint/no-unused-vars
+  private _fromServices(services): void {}
 
   private _xmlnsMap(): string {
     const xmlns = this.definitions.xmlns;
@@ -1351,6 +1511,231 @@ export class WSDL {
     }
     return str;
   }
+
+  private _orderIndexCache: WeakMap<any, Map<string, number>> = new WeakMap();
+
+  private _getOrderIndexFor(schemaObject: any, schema: any): Map<string, number> {
+    if (!schemaObject || !schema) return new Map();
+    const cached = this._orderIndexCache.get(schemaObject);
+    if (cached) return cached;
+
+    let pos = 0;
+    const index = new Map<string, number>();
+
+    const assign = (local: string) => {
+      if (local && !index.has(local)) index.set(local, pos++);
+    };
+
+    const getLocalFromElement = (el: any): string | null => {
+      if (el.$name) return el.$name;
+      if (el.$ref) return splitQName(el.$ref).name;
+      return null;
+    };
+
+    const firstGroup = (node: any): any => {
+      if (!node || !Array.isArray(node.children)) return null;
+      for (const ch of node.children) {
+        if (ch && (ch.name === 'sequence' || ch.name === 'choice' || ch.name === 'all' || ch.name === 'group')) {
+          return ch;
+        }
+
+        if (ch && (ch.name === 'complexContent' || ch.name === 'simpleContent' || ch.name === 'extension' || ch.name === 'restriction')) {
+          const g = firstGroup(ch);
+          if (g) return g;
+        }
+      }
+      return null;
+    };
+
+    const resolveTypeNode = (qname: string, context: any = schema, contextNamespace?: string): any => {
+      if (!qname) return null;
+      const q = splitQName(qname);
+      let ns;
+
+      if (q.prefix === TNS_PREFIX) {
+        ns = (context && (context.$targetNamespace || context.targetNamespace)) || contextNamespace || (schema && (schema.$targetNamespace || schema.targetNamespace));
+      } else {
+        ns =
+          (context && context.xmlns && context.xmlns[q.prefix]) ||
+          (context && context.schemaXmlns && context.schemaXmlns[q.prefix]) ||
+          (schema && schema.xmlns && schema.xmlns[q.prefix]) ||
+          (this.definitions.xmlns && this.definitions.xmlns[q.prefix]);
+      }
+
+      if (!ns || !this.definitions.schemas || !this.definitions.schemas[ns]) {
+        return null;
+      }
+      const targetSchema = this.definitions.schemas[ns];
+      return targetSchema.complexTypes[q.name] || targetSchema.types[q.name] || targetSchema.elements[q.name] || null;
+    };
+
+    const walkBaseSequence = (node: any, seen = new Set<any>(), contextNamespace?: string): void => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+
+      contextNamespace = contextNamespace || node.$targetNamespace || node.targetNamespace;
+
+      if (node.name === 'extension' && node.$base) {
+        const baseQName = splitQName(node.$base);
+        const baseNamespace = baseQName.prefix === TNS_PREFIX ? contextNamespace : (node.xmlns && node.xmlns[baseQName.prefix]) || (node.schemaXmlns && node.schemaXmlns[baseQName.prefix]) || contextNamespace;
+        const baseType = resolveTypeNode(node.$base, node, contextNamespace);
+        if (baseType) {
+          walkBaseSequence(baseType, seen, baseType.$targetNamespace || baseType.targetNamespace || baseNamespace);
+          walkGroup(firstGroup(baseType));
+        }
+      }
+
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          walkBaseSequence(child, seen, contextNamespace);
+        }
+      }
+    };
+
+    const resolveGroupCompositor = (grp: any): any => {
+      if (!grp) return null;
+      if (grp.$ref) {
+        const q = splitQName(grp.$ref);
+        const ns =
+          (schema && schema.xmlns && schema.xmlns[q.prefix]) ||
+          (schema && schema.schemaXmlns && schema.schemaXmlns[q.prefix]) ||
+          (this.definitions.xmlns && this.definitions.xmlns[q.prefix]) ||
+          (this.definitions.xmlns && this.definitions.xmlns[q.prefix]);
+
+        const targetSchema = ns && this.definitions.schemas && this.definitions.schemas[ns];
+        const gdef = (targetSchema && targetSchema.groups && targetSchema.groups[q.name]) || (schema && schema.groups && schema.groups[q.name]);
+
+        if (gdef && Array.isArray(gdef.children)) {
+          return firstGroup(gdef) || null;
+        }
+        return null;
+      }
+      return firstGroup(grp);
+    };
+
+    const walkGroup = (node: any) => {
+      if (!node) return;
+      switch (node.name) {
+        case 'sequence':
+          for (const child of node.children || []) {
+            if (!child) continue;
+            if (child.name === 'element') {
+              const nm = getLocalFromElement(child);
+              if (nm) assign(nm);
+            } else if (child.name === 'group') {
+              const comp = resolveGroupCompositor(child);
+              walkGroup(comp);
+            } else if (child.name === 'choice') {
+              const snapshotPos = pos;
+              const names = collectChoiceAlternatives(child);
+              for (const name of names) {
+                if (!index.has(name)) index.set(name, snapshotPos);
+              }
+              pos = snapshotPos + 1;
+            } else if (child.name === 'sequence') {
+              walkGroup(child);
+            }
+            // skip any's here
+          }
+          break;
+
+        case 'choice': {
+          const names = collectChoiceAlternatives(node);
+          const snapshotPos = pos;
+          for (const name of names) {
+            if (!index.has(name)) index.set(name, snapshotPos);
+          }
+          pos = snapshotPos + 1;
+          break;
+        }
+
+        case 'group':
+          walkGroup(resolveGroupCompositor(node));
+          break;
+
+        case 'all':
+        default:
+          break;
+      }
+    };
+
+    const collectChoiceAlternatives = (choice: any): string[] => {
+      const out: string[] = [];
+
+      const visit = (n: any) => {
+        if (!n) return;
+
+        if (n.name === 'element') {
+          const nm = getLocalFromElement(n);
+          if (nm) {
+            out.push(nm);
+          }
+        } else if (n.name === 'group') {
+          const comp = resolveGroupCompositor(n);
+          visit(comp);
+        } else if (n.name === 'sequence' || n.name === 'choice') {
+          for (const child of n.children || []) visit(child);
+        }
+      };
+      for (const child of choice.children || []) visit(child);
+      return out;
+    };
+
+    walkBaseSequence(schemaObject);
+    walkGroup(firstGroup(schemaObject));
+
+    this._orderIndexCache.set(schemaObject, index);
+
+    return index;
+  }
+
+  private _orderElementKeys(obj: any, schemaObject: any, schema: any): string[] {
+    const keys: { key: string; idx: number; local: string }[] = [];
+
+    let i = 0;
+
+    for (const k of Object.keys(obj)) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+
+      if (k === this.options.attributesKey || k === this.options.xmlKey || k === this.options.valueKey) continue;
+
+      const local = splitQName(k).name;
+
+      keys.push({ key: k, idx: i++, local });
+    }
+
+    const orderIndex = this._getOrderIndexFor(schemaObject, schema);
+    if (!orderIndex.size) {
+      return keys.map((k) => k.key);
+    }
+
+    keys.sort((a, b) => {
+      const ai = orderIndex.has(a.local) ? (orderIndex.get(a.local) as number) : Number.POSITIVE_INFINITY;
+      const bi = orderIndex.has(b.local) ? (orderIndex.get(b.local) as number) : Number.POSITIVE_INFINITY;
+      if (ai !== bi) return ai - bi;
+      return a.idx - b.idx;
+    });
+
+    return keys.map((k) => k.key);
+  }
+
+  private _addSpecialKeys(obj: any, keys: string[]) {
+    const attrsKey = this.options.attributesKey;
+    const xmlKey = this.options.xmlKey;
+    const valueKey = this.options.valueKey;
+
+    const frontSpecials = [];
+    if (Object.prototype.hasOwnProperty.call(obj, attrsKey)) {
+      frontSpecials.push(attrsKey);
+    }
+
+    const tailSpecials = [];
+    for (const k of Object.keys(obj)) {
+      if (k === xmlKey || k === valueKey) tailSpecials.push(k);
+    }
+
+    return [...frontSpecials, ...keys, ...tailSpecials];
+  }
 }
 
 type WSDLCallback = (error: any, result?: WSDL) => any;
@@ -1376,8 +1761,6 @@ type WSDLCallback = (error: any, result?: WSDL) => any;
 function open_wsdl_recursive(uri: any, callback: WSDLCallback);
 function open_wsdl_recursive(uri: any, options: IOptions, callback: WSDLCallback);
 function open_wsdl_recursive(uri: any, p2: WSDLCallback | IOptions, p3?: WSDLCallback) {
-  let fromCache;
-  let WSDL_CACHE;
   let options: IOptions;
   let callback: WSDLCallback;
 
@@ -1389,13 +1772,37 @@ function open_wsdl_recursive(uri: any, p2: WSDLCallback | IOptions, p3?: WSDLCal
     callback = p3;
   }
 
-  WSDL_CACHE = options.WSDL_CACHE;
+  const fromCache = options.WSDL_CACHE[uri];
 
-  if (fromCache = WSDL_CACHE[uri]) {
+  if (fromCache) {
     return callback.call(fromCache, null, fromCache);
   }
 
   return open_wsdl(uri, options, callback);
+}
+
+/**
+ * Lets `overrideImportLocation` reject redirects of the root WSDL by throwing an error.
+ * The root WSDL is not an import, so the location that the function returns is not used.
+ */
+function protectRootRedirects(options: IOptions): IOptions['wsdl_options'] {
+  const wsdlOptions: any = options.wsdl_options;
+  // Imports already have their own redirect policy
+  if (typeof wsdlOptions?.overrideImportLocation !== 'function' || wsdlOptions[IMPORT_REDIRECT_POLICY]) {
+    return wsdlOptions;
+  }
+
+  const existingBeforeRedirect = wsdlOptions.beforeRedirect;
+  return Object.assign({}, wsdlOptions, {
+    beforeRedirect: (redirectOptions, responseDetails, requestDetails) => {
+      const suppliedLocation = responseDetails.headers?.location ?? redirectOptions.href;
+      wsdlOptions.overrideImportLocation(redirectOptions.href, requestDetails.url, suppliedLocation, options);
+
+      if (typeof existingBeforeRedirect === 'function') {
+        existingBeforeRedirect(redirectOptions, responseDetails, requestDetails);
+      }
+    },
+  });
 }
 
 export function open_wsdl(uri: any, callback: WSDLCallback);
@@ -1414,10 +1821,10 @@ export function open_wsdl(uri: any, p2: WSDLCallback | IOptions, p3?: WSDLCallba
   // initialize cache when calling open_wsdl directly
   const WSDL_CACHE = options.WSDL_CACHE || {};
   const request_headers = options.wsdl_headers;
-  const request_options = options.wsdl_options;
+  const request_options = protectRootRedirects(options);
 
   let wsdl: WSDL;
-  if (/^\<\?xml[^>]*?>/i.test(uri)) {
+  if (/^<\?xml[^>]*?>/i.test(uri)) {
     wsdl = new WSDL(uri, uri, options);
     WSDL_CACHE[uri] = wsdl;
     wsdl.WSDL_CACHE = WSDL_CACHE;
@@ -1437,18 +1844,24 @@ export function open_wsdl(uri: any, p2: WSDLCallback | IOptions, p3?: WSDLCallba
   } else {
     debug('Reading url: %s', uri);
     const httpClient = options.httpClient || new HttpClient(options);
-    httpClient.request(uri, null /* options */, (err, response, definition) => {
-      if (err) {
-        callback(err);
-      } else if (response && response.status === 200) {
-        wsdl = new WSDL(definition, uri, options);
-        WSDL_CACHE[uri] = wsdl;
-        wsdl.WSDL_CACHE = WSDL_CACHE;
-        wsdl.onReady(callback);
-      } else {
-        callback(new Error('Invalid WSDL URL: ' + uri + '\n\n\r Code: ' + response.status + '\n\n\r Response Body: ' + response.data));
-      }
-    }, request_headers, request_options);
+    httpClient.request(
+      uri,
+      null /* options */,
+      (err, response, definition) => {
+        if (err) {
+          callback(err);
+        } else if (response && response.status === 200) {
+          wsdl = new WSDL(definition, uri, options);
+          WSDL_CACHE[uri] = wsdl;
+          wsdl.WSDL_CACHE = WSDL_CACHE;
+          wsdl.onReady(callback);
+        } else {
+          callback(new Error('Invalid WSDL URL: ' + uri + '\n\n\r Code: ' + response.status + '\n\n\r Response Body: ' + response.data));
+        }
+      },
+      request_headers,
+      request_options,
+    );
   }
 
   return wsdl;
